@@ -25,6 +25,7 @@ import pandas as pd
 import streamlit as st
 
 import geopandas as gpd
+import shapely
 import matplotlib
 
 matplotlib.use("Agg")
@@ -348,7 +349,7 @@ def swath_geometry(p, width):
         poly = Polygon(q)
         if poly.area > 1e-6:
             quads.append(poly if poly.is_valid else make_valid(poly))
-    return unary_union(quads) if quads else None
+    return safe_union(quads) if quads else None
 
 
 def polygonal(geom):
@@ -358,7 +359,7 @@ def polygonal(geom):
     if geom.geom_type in ("Polygon", "MultiPolygon"):
         return geom
     parts = [g for g in getattr(geom, "geoms", []) if g.geom_type in ("Polygon", "MultiPolygon")]
-    return unary_union(parts) if parts else Polygon()
+    return safe_union(parts) if parts else Polygon()
 
 
 def overlap_geometry(geoms):
@@ -368,22 +369,52 @@ def overlap_geometry(geoms):
     for i, g in enumerate(geoms):
         for j in tree.query(g):
             if j > i:
-                inter = polygonal(g.intersection(geoms[j]))
+                inter = polygonal(safe_op(g, geoms[j], "intersection"))
                 if inter.area > 0.01:
                     pieces.append(inter)
-    return unary_union(pieces) if pieces else Polygon()
+    return safe_union(pieces) if pieces else Polygon()
 
 
 # --------------------------------------------------------------------------
 # 5. Procesamiento principal
 # --------------------------------------------------------------------------
+GRID = 0.01   # metros: precisión fija de respaldo para operaciones geométricas
+
+
+def _valid(g):
+    if g is None or g.is_empty:
+        return Polygon()
+    return g if g.is_valid else make_valid(g)
+
+
 def safe_union(geoms):
-    """unary_union que reintenta con buffer(0) si GEOS reporta un error topológico."""
-    geoms = [g for g in geoms if g is not None and not g.is_empty]
-    try:
-        return unary_union(geoms)
-    except Exception:
-        return unary_union([make_valid(g).buffer(0) for g in geoms])
+    """Unión tolerante a errores topológicos de GEOS (reintenta con precisión fija y buffer(0))."""
+    geoms = [_valid(g) for g in geoms if g is not None and not g.is_empty]
+    if not geoms:
+        return Polygon()
+    attempts = (lambda: unary_union(geoms),
+                lambda: shapely.union_all(geoms, grid_size=GRID),
+                lambda: unary_union([g.buffer(0) for g in geoms]))
+    for fn in attempts:
+        try:
+            return fn()
+        except Exception:
+            continue
+    raise DataError("No se pudieron unir las geometrías: hay polígonos inválidos en el archivo.")
+
+
+def safe_op(a, b, op):
+    """a.<op>(b) con reintentos si GEOS lanza TopologyException."""
+    a, b = _valid(a), _valid(b)
+    attempts = (lambda: getattr(a, op)(b),
+                lambda: getattr(a, op)(b, grid_size=GRID),
+                lambda: getattr(a.buffer(0), op)(b.buffer(0)))
+    for fn in attempts:
+        try:
+            return fn()
+        except Exception:
+            continue
+    raise DataError("Error topológico al cruzar geometrías: revise que los polígonos sean válidos.")
 
 
 def to_metric_crs(gdf, fallback_epsg):
@@ -433,7 +464,8 @@ def process(poly_up, gps_up, params):
         raise DataError("Polígono: el archivo no contiene geometrías de tipo polígono.")
     gdf = to_metric_crs(gdf, params["epsg"])
     crs = gdf.crs
-    gdf["geometry"] = gdf.geometry.apply(lambda g: g if g.is_valid else make_valid(g))
+    gdf["geometry"] = gdf.geometry.apply(lambda g: polygonal(_valid(g)))
+    gdf = gdf[~gdf.geometry.is_empty].copy()
     poly_u = polygonal(safe_union(list(gdf.geometry)))
     area_poly = poly_u.area / 1e4
 
@@ -464,16 +496,12 @@ def process(poly_up, gps_up, params):
     geoms += [g for g in direct if not g.is_empty]
     applied = polygonal(safe_union(geoms))
     overlap = overlap_geometry(geoms) if len(geoms) > 1 else Polygon()
-    try:
-        inside = applied.intersection(poly_u)
-        ov_in = overlap.intersection(poly_u)
-        green = polygonal(inside.difference(ov_in))
-        yellow = polygonal(ov_in)
-        red = polygonal(applied.difference(poly_u))
-        gaps = polygonal(poly_u.difference(applied))
-    except Exception as exc:
-        raise DataError("Error geométrico al cruzar el polígono con las fajas "
-                        f"({type(exc).__name__}: {exc}). Revise que el polígono no tenga geometrías inválidas.")
+    inside = safe_op(applied, poly_u, "intersection")
+    ov_in = safe_op(overlap, poly_u, "intersection")
+    green = polygonal(safe_op(inside, ov_in, "difference"))
+    yellow = polygonal(ov_in)
+    red = polygonal(safe_op(applied, poly_u, "difference"))
+    gaps = polygonal(safe_op(poly_u, applied, "difference"))
 
     ha = lambda g: g.area / 1e4
     a_in, a_ov, a_out, a_gap = ha(inside), ha(yellow), ha(red), ha(gaps)
@@ -498,8 +526,8 @@ def process(poly_up, gps_up, params):
         g = row.geometry
         pa = g.area / 1e4
         try:
-            ap = g.intersection(applied).area / 1e4
-            ovp = g.intersection(ov_tree_geom).area / 1e4
+            ap = safe_op(g, applied, "intersection").area / 1e4
+            ovp = safe_op(g, ov_tree_geom, "intersection").area / 1e4
         except Exception:
             ap = ovp = 0.0
         rows.append({
